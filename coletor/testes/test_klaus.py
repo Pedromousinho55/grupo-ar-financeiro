@@ -138,3 +138,41 @@ def test_importar_klaus_baixa_paginas_e_importa(tmp_path, monkeypatch):
     assert resumos[1].paginas == 0
     assert len(importados) == 2 and all("notas-20261118-20261125" in n for n in importados)
     assert (tmp_path / "klaus" / "29226702000170").is_dir()
+
+
+def test_tenta_de_novo_em_queda_de_rede_e_502():
+    c, f = cliente([urllib.error.URLError("conexão caiu"), erro(502), Resposta(200, {}, _zip())])
+    assert c.baixar("1", INI, FIM, 1)[:2] == b"PK"
+    assert len(f.pedidos) == 3
+
+
+def test_erro_numa_empresa_nao_derruba_as_outras(tmp_path, monkeypatch):
+    class R:
+        por_loja = {"Voar": 1}
+        notas_novas, eventos_novos, erros = 1, 0, []
+
+    monkeypatch.setattr(klaus, "importar", lambda banco, arq, pasta: R())
+
+    class Banco:
+        def lojas(self):
+            return [{"id": "a", "apelido": "Arvo", "cnpj": "1"}, {"id": "v", "apelido": "Voar", "cnpj": "2"}]
+
+        def iniciar_execucao(self, d):
+            return 1
+
+        def terminar_execucao(self, i, d):
+            pass
+
+    class Cliente:
+        def paginas(self, cnpj, ini, fim, eventos=False):
+            if cnpj == "1":
+                raise ValueError("resposta estranha")
+            return 0 if eventos else 1
+
+        def baixar(self, cnpj, ini, fim, nsu, eventos=False):
+            return _zip()
+
+    resumos = klaus.importar_klaus(Banco(), tmp_path, cliente=Cliente(), hoje=FIM)
+    assert [r.loja for r in resumos] == ["Arvo", "Voar"]
+    assert resumos[0].erros and "inesperado" in resumos[0].erros[0]
+    assert resumos[1].notas_novas == 1

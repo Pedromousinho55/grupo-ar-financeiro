@@ -11,6 +11,7 @@ Os zips ficam na pasta local de XMLs (cópia) e passam pelo mesmo importador do 
 """
 from __future__ import annotations
 
+import http.client
 import logging
 import socket
 import time
@@ -66,8 +67,8 @@ class ClienteKlaus:
                 with self._abrir(req, timeout=180) as r:
                     return r.status, dict(r.headers), r.read()
             except urllib.error.HTTPError as e:
-                if e.code == 429:  # muitas chamadas: espera e tenta de novo
-                    self._dormir(int(e.headers.get("Retry-After") or espera))
+                if e.code == 429 or e.code >= 500:  # muitas chamadas ou Klaus fora do ar: espera e tenta de novo
+                    self._dormir(int(e.headers.get("Retry-After") or espera) if e.code == 429 else espera)
                     espera = min(espera * 2, 120)
                     continue
                 if e.code == 404:  # nenhuma nota no período
@@ -75,7 +76,12 @@ class ClienteKlaus:
                 if e.code in (401, 403):
                     raise ErroKlaus(f"Klaus recusou o token (HTTP {e.code}). Gere outro token no perfil master.") from e
                 raise ErroKlaus(f"Klaus respondeu HTTP {e.code} em {sufixo or 'contagem'}") from e
-        raise ErroKlaus("Klaus continua pedindo para esperar (HTTP 429)")
+            except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, socket.timeout) as e:
+                # queda de conexão/rede: espera e tenta de novo
+                self._dormir(espera)
+                espera = min(espera * 2, 120)
+                continue
+        raise ErroKlaus("Klaus fora do ar ou pedindo para esperar depois de várias tentativas")
 
     def paginas(self, cnpj: str, inicio: date, fim: date, eventos: bool = False) -> int:
         """Quantas páginas há no período (0 = nenhum documento)."""
@@ -150,7 +156,10 @@ def importar_klaus(banco: Banco, pasta_local: Path, dias: int = 7, so_loja: str 
                 "eventos_novos": r.eventos_novos, "motivo": f"Klaus {inicio:%d/%m}–{hoje:%d/%m}: {r.paginas} página(s)",
                 "erro": "; ".join(r.erros)[:500] or None})
             log.info("Klaus %s: %s notas (%s novas), %s eventos novos", loja["apelido"], r.notas, r.notas_novas, r.eventos_novos)
-        except ErroKlaus as e:
+        except Exception as e:  # erro numa empresa não derruba a rodada das outras
+            if not isinstance(e, ErroKlaus):
+                log.exception("Klaus %s: erro inesperado", loja["apelido"])
+                e = ErroKlaus(f"erro inesperado: {e}")
             r = ResumoKlaus(loja["apelido"], erros=[str(e)])
             banco.terminar_execucao(exec_id, {"fim": datetime.now().astimezone().isoformat(), "erro": str(e)[:500]})
             log.error("Klaus %s: %s", loja["apelido"], e)
